@@ -240,7 +240,8 @@ UINT CProcessPaste::MarkAsPastedThread(LPVOID pParam)
 				for (int i = 0; i < clipCount; i++)
 				{
 					int id = pData->ids.ElementAt(i);
-					theApp.m_db.execDMLEx(_T("UPDATE Main SET lastPasteDate = %d where lID = %d;"), (int)CTime::GetCurrentTime().GetTime(), id);
+					//每次粘贴累加使用次数, 供分级保存时长与列表显示使用
+				theApp.m_db.execDMLEx(_T("UPDATE Main SET lastPasteDate = %d, pasteCount = COALESCE(pasteCount, 0) + 1 where lID = %d;"), (int)CTime::GetCurrentTime().GetTime(), id);
 				}
 			}
 			CATCH_SQLITE_EXCEPTION

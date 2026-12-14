@@ -147,6 +147,7 @@ public:
 	double m_stickyClipGroupOrder;
 	BOOL m_globalShortCut;
 	CTime m_lastPasteDate;
+	int m_pasteCount; //被粘贴使用的累计次数, 用于分级延长保存时长与界面显示
 	int m_moveToGroupShortCut;
 	BOOL m_globalMoveToGroupShortCut;
 	CopyReasonEnum::CopyReason m_copyReason;

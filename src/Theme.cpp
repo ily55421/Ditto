@@ -50,7 +50,7 @@ void CTheme::LoadDefaults()
 	m_searchTextBoxFocusBG = RGB(255, 255, 255);
 	m_searchTextBoxFocusText = RGB(0, 0, 0);
 	m_searchTextBoxFocusBorder = RGB(255, 255, 255);
-	m_searchTextHighlight = RGB(255, 0, 0);
+	m_searchTextHighlight = RGB(220, 38, 38); //原纯红(255,0,0)过刺眼, 改为柔和的红色高亮(有主题文件时仍以主题为准)
 
 	m_groupTreeBG = RGB(240, 240, 240);
 	m_groupTreeText = RGB(127, 127, 127);

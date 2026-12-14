@@ -234,7 +234,8 @@ CClip::CClip() :
 	m_clipGroupOrder(0),
 	m_globalShortCut(FALSE),
 	m_moveToGroupShortCut(0),
-	m_globalMoveToGroupShortCut(FALSE)
+	m_globalMoveToGroupShortCut(FALSE),
+	m_pasteCount(0)
 {
 	m_copyReason = CopyReasonEnum::COPY_TO_UNKOWN;
 	m_addToDbStickyEnum = AddToDbStickyEnum::INVALID;
@@ -260,7 +261,8 @@ void CClip::Clear()
 	m_globalShortCut = FALSE;
 	m_moveToGroupShortCut = 0;
 	m_globalMoveToGroupShortCut = 0;
-	
+	m_pasteCount = 0;
+
 	EmptyFormats();
 }
 
@@ -279,6 +281,7 @@ const CClip& CClip::operator=(const CClip &clip)
 	m_csQuickPaste = clip.m_csQuickPaste;
 	m_moveToGroupShortCut = clip.m_moveToGroupShortCut;
 	m_globalMoveToGroupShortCut = clip.m_globalMoveToGroupShortCut;
+	m_pasteCount = clip.m_pasteCount;
 
 	INT_PTR nCount = clip.m_Formats.GetSize();
 	
@@ -784,8 +787,9 @@ bool CClip::AddToDB(bool bCheckForDuplicates)
 
 				CString sql;
 				
-				sql.Format(_T("UPDATE Main SET clipOrder = %f where lID = %d;"), 
-								m_clipOrder, nID);
+				//重复复制同一内容视为一次使用: 累加使用次数并刷新最近使用时间, 使其在自动清理时保活更久
+				sql.Format(_T("UPDATE Main SET clipOrder = %f, lastPasteDate = %lld, pasteCount = COALESCE(pasteCount, 0) + 1 where lID = %d;"),
+										m_clipOrder, (long long)m_Time.GetTime(), nID);
 
 				int ret = theApp.m_db.execDML(sql);
 
@@ -958,8 +962,8 @@ bool CClip::AddToMainTable()
 		m_csQuickPaste.Replace(_T("'"), _T("''"));
 
 		CString cs;
-		cs.Format(_T("INSERT into Main (lDate, mText, lShortCut, lDontAutoDelete, CRC, bIsGroup, lParentID, QuickPasteText, clipOrder, clipGroupOrder, globalShortCut, lastPasteDate, stickyClipOrder, stickyClipGroupOrder, MoveToGroupShortCut, GlobalMoveToGroupShortCut) ")
-						_T("values(%lld, '%s', %d, %d, %d, %d, %d, '%s', %f, %f, %d, %lld, %f, %f, %d, %d);"),
+		cs.Format(_T("INSERT into Main (lDate, mText, lShortCut, lDontAutoDelete, CRC, bIsGroup, lParentID, QuickPasteText, clipOrder, clipGroupOrder, globalShortCut, lastPasteDate, stickyClipOrder, stickyClipGroupOrder, MoveToGroupShortCut, GlobalMoveToGroupShortCut, pasteCount) ")
+						_T("values(%lld, '%s', %d, %d, %d, %d, %d, '%s', %f, %f, %d, %lld, %f, %f, %d, %d, %d);"),
 							m_Time.GetTime(),
 							m_Desc,
 							m_shortCut,
@@ -975,7 +979,8 @@ bool CClip::AddToMainTable()
 							m_stickyClipOrder,
 							m_stickyClipGroupOrder,
 							m_moveToGroupShortCut,
-							m_globalMoveToGroupShortCut);
+							m_globalMoveToGroupShortCut,
+							m_pasteCount);
 
 		theApp.m_db.execDML(cs);
 
@@ -1582,6 +1587,15 @@ BOOL CClip::LoadMainTable(int id)
 			m_stickyClipGroupOrder = q.getFloatField(_T("stickyClipGroupOrder"));
 			m_moveToGroupShortCut = q.getIntField(_T("MoveToGroupShortCut"));
 			m_globalMoveToGroupShortCut = q.getIntField(_T("GlobalMoveToGroupShortCut"));
+			//旧库未迁移出 pasteCount 列时容错为 0, 不影响整行读取
+			try
+			{
+				m_pasteCount = q.getIntField(_T("pasteCount"));
+			}
+			catch (...)
+			{
+				m_pasteCount = 0;
+			}
 
 			m_id = id;
 

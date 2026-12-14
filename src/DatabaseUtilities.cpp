@@ -216,6 +216,9 @@ BOOL OpenDatabase(CString dbPath)
 
 		theApp.m_db.setBusyTimeout(CGetSetOptions::GetDbTimeout());
 		theApp.m_db.SetRegexCaseInsensitive(CGetSetOptions::GetRegexCaseInsensitive());
+		//检索性能: 扩大页缓存并把临时结果放内存, 减少大库搜索时的磁盘 IO (对加密库同样安全)
+		theApp.m_db.execDML(_T("PRAGMA cache_size = -32000"));
+		theApp.m_db.execDML(_T("PRAGMA temp_store = MEMORY"));
 
 		return TRUE;
 	}
@@ -471,6 +474,50 @@ BOOL ValidDB(CString csPath, BOOL bUpgrade)
 			e.errorCode();
 		}
 
+		//使用次数: 多次粘贴过的文本在自动清理时延长保存时长, 隔几天仍能检索到
+		try
+		{
+			db.execQuery(_T("SELECT pasteCount FROM Main"));
+		}
+		catch (CppSQLite3Exception& e)
+		{
+			e.errorCode();
+
+			db.execDML(_T("ALTER TABLE Main ADD pasteCount INTEGER"));
+			//历史数据无使用次数记录: 曾被粘贴过的近似记为 1 次(lastPasteDate 晚于复制时间), 其余 0 次, 之后每次粘贴累加
+			db.execDML(_T("UPDATE Main SET pasteCount = CASE WHEN lastPasteDate > lDate THEN 1 ELSE 0 END WHERE pasteCount IS NULL"));
+		}
+
+		//全文检索索引: FTS5 trigram 支持中文子串检索, 替代大库上缓慢的 LIKE '%...%' 全表扫描; 不支持 FTS5 时捕获异常后由界面层回退 LIKE
+		try
+		{
+			bool ftsExists = false;
+			CppSQLite3Query qFts = db.execQuery(_T("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'MainFts'"));
+			if (qFts.eof() == false)
+			{
+				ftsExists = true;
+			}
+
+			db.execDML(_T("DROP TRIGGER IF EXISTS ditto_fts_ai"));
+			db.execDML(_T("DROP TRIGGER IF EXISTS ditto_fts_ad"));
+			db.execDML(_T("DROP TRIGGER IF EXISTS ditto_fts_au"));
+
+			db.execDML(_T("CREATE VIRTUAL TABLE IF NOT EXISTS MainFts USING fts5(mText, content = 'Main', content_rowid = 'lID', tokenize = 'trigram case_sensitive 0')"));
+			db.execDML(_T("CREATE TRIGGER ditto_fts_ai AFTER INSERT ON Main BEGIN INSERT INTO MainFts(rowid, mText) VALUES(new.lID, new.mText); END"));
+			db.execDML(_T("CREATE TRIGGER ditto_fts_ad AFTER DELETE ON Main BEGIN INSERT INTO MainFts(MainFts, rowid, mText) VALUES('delete', old.lID, old.mText); END"));
+			db.execDML(_T("CREATE TRIGGER ditto_fts_au AFTER UPDATE OF mText ON Main BEGIN INSERT INTO MainFts(MainFts, rowid, mText) VALUES('delete', old.lID, old.mText); INSERT INTO MainFts(rowid, mText) VALUES(new.lID, new.mText); END"));
+
+			if (ftsExists == false)
+			{
+				Log(_T("Building MainFts full text index (first time)"));
+				db.execDML(_T("INSERT INTO MainFts(MainFts) VALUES('rebuild')"));
+			}
+		}
+		catch (CppSQLite3Exception& e)
+		{
+			Log(StrF(_T("MainFts index unavailable, falling back to LIKE search: %s"), e.errorMessage()));
+		}
+
 		db.execDML(_T("DROP INDEX IF EXISTS Main_NoGroup"));
 		db.execDML(_T("DROP INDEX IF EXISTS Main_InGroup"));
 		db.execDML(_T("DROP INDEX IF EXISTS Main_ShortCut"));
@@ -482,6 +529,8 @@ BOOL ValidDB(CString csPath, BOOL bUpgrade)
 		db.execDML(_T("CREATE INDEX IF NOT EXISTS Main_ShortCut2 on Main(lShortCut DESC, globalShortCut DESC)"));
 		db.execDML(_T("CREATE INDEX IF NOT EXISTS Main_MoveToGroup on Main(MoveToGroupShortCut DESC, GlobalMoveToGroupShortCut DESC)"));
 		db.execDML(_T("CREATE INDEX IF NOT EXISTS Main_CRC on Main(CRC ASC)"));
+		db.execDML(_T("CREATE INDEX IF NOT EXISTS Main_LastPasteDate on Main(lastPasteDate DESC)"));
+		db.execDML(_T("CREATE INDEX IF NOT EXISTS Main_PasteCount on Main(pasteCount DESC, lastPasteDate DESC)"));
 	}
 	CATCH_SQLITE_EXCEPTION_AND_RETURN(FALSE)
 
@@ -713,6 +762,7 @@ BOOL CreateDB(CString csFile)
 			_T("clipGroupOrder REAL, ")
 			_T("globalShortCut INTEGER, ")
 			_T("lastPasteDate INTEGER, ")
+			_T("pasteCount INTEGER, ")
 			_T("stickyClipOrder REAL, ")
 			_T("stickyClipGroupOrder REAL, ")
 			_T("MoveToGroupShortCut INTEGER, ")
@@ -764,6 +814,22 @@ BOOL CreateDB(CString csFile)
 		db.execDML(_T("CREATE INDEX IF NOT EXISTS Main_ShortCut2 on Main(lShortCut DESC, globalShortCut DESC)"));
 		db.execDML(_T("CREATE INDEX IF NOT EXISTS Main_MoveToGroup on Main(MoveToGroupShortCut DESC, GlobalMoveToGroupShortCut DESC)"));
 		db.execDML(_T("CREATE INDEX IF NOT EXISTS Main_CRC on Main(CRC ASC)"));
+
+		db.execDML(_T("CREATE INDEX IF NOT EXISTS Main_LastPasteDate on Main(lastPasteDate DESC)"));
+		db.execDML(_T("CREATE INDEX IF NOT EXISTS Main_PasteCount on Main(pasteCount DESC, lastPasteDate DESC)"));
+
+		//全文检索索引同 ValidDB, 失败不阻断建库(界面层会回退 LIKE)
+		try
+		{
+			db.execDML(_T("CREATE VIRTUAL TABLE IF NOT EXISTS MainFts USING fts5(mText, content = 'Main', content_rowid = 'lID', tokenize = 'trigram case_sensitive 0')"));
+			db.execDML(_T("CREATE TRIGGER ditto_fts_ai AFTER INSERT ON Main BEGIN INSERT INTO MainFts(rowid, mText) VALUES(new.lID, new.mText); END"));
+			db.execDML(_T("CREATE TRIGGER ditto_fts_ad AFTER DELETE ON Main BEGIN INSERT INTO MainFts(MainFts, rowid, mText) VALUES('delete', old.lID, old.mText); END"));
+			db.execDML(_T("CREATE TRIGGER ditto_fts_au AFTER UPDATE OF mText ON Main BEGIN INSERT INTO MainFts(MainFts, rowid, mText) VALUES('delete', old.lID, old.mText); INSERT INTO MainFts(rowid, mText) VALUES(new.lID, new.mText); END"));
+		}
+		catch (CppSQLite3Exception& e)
+		{
+			e.errorCode();
+		}
 
 		db.close();
 	}
@@ -859,19 +925,22 @@ BOOL RemoveOldEntries(bool checkIdleTime)
 				CClipIDs IDs;
 				int clipId;
 
-				CppSQLite3Query q = db.execQueryEx(_T("SELECT lID, lShortCut, lParentID, lDontAutoDelete, stickyClipOrder, stickyClipGroupOrder FROM Main WHERE bIsGroup = 0 ORDER BY clipOrder DESC LIMIT -1 OFFSET %d"), lMax);
+				CppSQLite3Query q = db.execQueryEx(_T("SELECT lID, lShortCut, lParentID, lDontAutoDelete, stickyClipOrder, stickyClipGroupOrder, COALESCE(pasteCount, 0) AS pasteCount FROM Main WHERE bIsGroup = 0 ORDER BY clipOrder DESC LIMIT -1 OFFSET %d"), lMax);
 				while (q.eof() == false)
 				{
 					int shortcut = q.getIntField(_T("lShortCut"));
 					int dontDelete = q.getIntField(_T("lDontAutoDelete"));
 					int parentId = q.getIntField(_T("lParentID"));
+					int pasteCount = q.getIntField(_T("pasteCount"));
 					double stickyClipOrder = q.getFloatField(_T("stickyClipOrder"));
 					double stickyClipGroupOrder = q.getFloatField(_T("stickyClipGroupOrder"));
 
-					//Only delete entries that have no shortcut and don't have the flag set and aren't in groups and 
+					//Only delete entries that have no shortcut and don't have the flag set and aren't in groups and
+					//多次使用的文本(pasteCount>=3)不受条数上限清理影响, 避免常用内容隔几天被挤掉后检索不到
 					if (shortcut == 0 &&
 						dontDelete == 0 &&
 						parentId <= 0 &&
+						pasteCount < 3 &&
 						stickyClipOrder == -(2147483647) &&
 						stickyClipGroupOrder == -(2147483647))
 					{
@@ -896,14 +965,12 @@ BOOL RemoveOldEntries(bool checkIdleTime)
 
 			if (lExpire)
 			{
-				CTime now = CTime::GetCurrentTime();
-				now -= CTimeSpan(lExpire, 0, 0, 0);
-
+				//分级保存时长: 使用次数越多保留越久(2次x2, 3-4次x4, 5-9次x8, 10次以上x20), 多次使用的文本隔几天仍可检索
 				CClipIDs IDs;
 
 				CppSQLite3Query q = db.execQueryEx(_T("SELECT lID FROM Main ")
-					_T("WHERE lastPasteDate < %d AND ")
-					_T("bIsGroup = 0 AND lShortCut = 0 AND lParentID <= 0 AND lDontAutoDelete = 0 AND stickyClipOrder = -(2147483647) AND stickyClipGroupOrder = -(2147483647)"), (int)now.GetTime());
+					_T("WHERE lastPasteDate < %d - %d * 86400 * (CASE WHEN COALESCE(pasteCount, 0) >= 10 THEN 20 WHEN COALESCE(pasteCount, 0) >= 5 THEN 8 WHEN COALESCE(pasteCount, 0) >= 3 THEN 4 WHEN COALESCE(pasteCount, 0) >= 2 THEN 2 ELSE 1 END) AND ")
+					_T("bIsGroup = 0 AND lShortCut = 0 AND lParentID <= 0 AND lDontAutoDelete = 0 AND stickyClipOrder = -(2147483647) AND stickyClipGroupOrder = -(2147483647)"), (int)CTime::GetCurrentTime().GetTime(), lExpire);
 
 				while (q.eof() == false)
 				{

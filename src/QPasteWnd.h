@@ -32,7 +32,8 @@ public:
 		m_bHasShortCut(false), 
 		m_bHasParent(false),
 		m_dateCopied(0),
-		m_datePasted(0)
+		m_datePasted(0),
+		m_pasteCount(0)
 	{
 
 	}
@@ -55,6 +56,7 @@ public:
 	double m_stickyClipGroupOrder;
 	__int64 m_dateCopied;
 	__int64 m_datePasted;
+	int m_pasteCount;
 
 	static bool SortDesc(const CMainTable& d1, const CMainTable& d2)
 	{

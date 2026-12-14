@@ -1263,12 +1263,13 @@ LRESULT CQPasteWnd::OnReloadClipInUI(WPARAM wParam, LPARAM lParam)
 
 	theApp.m_FocusID = -1;
 
-	CppSQLite3Query q = theApp.m_db.execQueryEx(_T("SELECT clipOrder, clipGroupOrder, lastPasteDate, mText FROM Main WHERE lID = %d"), clipId);
+	CppSQLite3Query q = theApp.m_db.execQueryEx(_T("SELECT clipOrder, clipGroupOrder, lastPasteDate, pasteCount, mText FROM Main WHERE lID = %d"), clipId);
 	if (q.eof() == false)
 	{
 		double order = q.getFloatField(_T("clipOrder"));
 		double orderGroup = q.getFloatField(_T("clipGroupOrder"));
 		auto lastPasted = q.getInt64Field(_T("lastPasteDate"));
+		auto pasteCount = q.getIntField(_T("pasteCount"));
 		CString description = q.getStringField(_T("mText"));
 
 		std::vector<CMainTable>::iterator iter = m_listItems.begin();
@@ -1279,6 +1280,7 @@ LRESULT CQPasteWnd::OnReloadClipInUI(WPARAM wParam, LPARAM lParam)
 				if (updateFlags & UPDATE_AFTER_PASTE_SELECT_CLIP)
 				{
 					iter->m_datePasted = lastPasted;
+					iter->m_pasteCount = pasteCount;
 
 					if (iter->m_clipOrder != order || iter->m_clipGroupOrder != orderGroup)
 					{
@@ -1455,6 +1457,84 @@ void CQPasteWnd::UpdateStatus(bool bRepaintImmediately)
 
 	SetCustomWindowTitle(windowTitle);
 }
+// MainFts(FTS5 trigram) 是否可用: 无 FTS5 的构建或旧库未建表时返回 false, 由 FillList 回退原 LIKE 搜索; 结果只探测一次
+static bool IsMainFtsAvailable()
+{
+	static int s_ftsAvailable = -1;
+	if (s_ftsAvailable >= 0)
+	{
+		return s_ftsAvailable == 1;
+	}
+	s_ftsAvailable = 0;
+	try
+	{
+		CppSQLite3Query q = theApp.m_db.execQuery(_T("SELECT rowid FROM MainFts WHERE MainFts MATCH '\"ditto\"' LIMIT 0"));
+		s_ftsAvailable = 1;
+	}
+	catch (...)
+	{
+		s_ftsAvailable = 0;
+	}
+	return s_ftsAvailable == 1;
+}
+//把文本搜索转成 FTS5 MATCH 条件(简单搜索=整串短语, 普通搜索=多词全部命中); trigram 要求每词至少 3 字符, 短词/中文 2 字及带运算符/通配符/引号的查询返回 false 走原 LIKE 路径, 保证结果不变
+static bool TryBuildFtsDescriptionSql(CString csSearch, CString& sqlOut)
+{
+	if (CGetSetOptions::GetRegExTextSearch())
+	{
+		return false;
+	}
+	CString cs = csSearch;
+	cs.Trim();
+	if (cs.IsEmpty() ||
+		cs.FindOneOf(_T("*\"[]!")) >= 0)
+	{
+		return false;
+	}
+	//简单文本搜索(默认开启): 整串作为一个短语做子串匹配, 与原 LIKE '%整串%' 语义一致
+	if (CGetSetOptions::GetSimpleTextSearch())
+	{
+		if (cs.GetLength() < 3)
+		{
+			return false;
+		}
+		CString escCs = cs;
+		escCs.Replace(_T("'"), _T("''"));
+		sqlOut.Format(_T("Main.lID IN (SELECT rowid FROM MainFts WHERE MainFts MATCH '\"%s\"')"), escCs);
+		return true;
+	}
+	CStringArray tokens;
+	int pos = 0;
+	CString token;
+	while ((token = cs.Tokenize(_T(" \t\r\n"), pos)).IsEmpty() == FALSE)
+	{
+		tokens.Add(token);
+	}
+	if (tokens.GetCount() == 0)
+	{
+		return false;
+	}
+	CString matchExpr;
+	for (INT_PTR i = 0; i < tokens.GetCount(); i++)
+	{
+		CString upper = tokens[i];
+		upper.MakeUpper();
+		if (upper == _T("AND") || upper == _T("OR") || upper == _T("NOT") ||
+			tokens[i].GetLength() < 3)
+		{
+			return false;
+		}
+		CString escToken = tokens[i];
+		escToken.Replace(_T("'"), _T("''"));
+		if (matchExpr.IsEmpty() == FALSE)
+		{
+			matchExpr += _T(" AND ");
+		}
+		matchExpr += _T("\"") + escToken + _T("\"");
+	}
+	sqlOut.Format(_T("Main.lID IN (SELECT rowid FROM MainFts WHERE MainFts MATCH '%s')"), matchExpr);
+	return true;
+}
 
 BOOL CQPasteWnd::FillList(CString csSQLSearch)
 {
@@ -1555,10 +1635,15 @@ BOOL CQPasteWnd::FillList(CString csSQLSearch)
 		if (CGetSetOptions::GetSearchDescription() ||
 			(CGetSetOptions::GetSearchFullText() == FALSE && CGetSetOptions::GetSearchQuickPaste() == FALSE))
 		{
-			descriptionFormat.SetVariable("Main.mText");
+			//优先走 FTS5 trigram 索引(大库下远快于 LIKE 全表扫描); 短词/运算符等不满足条件时回退原 LIKE 路径
+			if (IsMainFtsAvailable() &&
+				TryBuildFtsDescriptionSql(csSQLSearch, descriptionSql) == FALSE)
+			{
+				descriptionFormat.SetVariable("Main.mText");
 
-			descriptionFormat.Parse(csSQLSearch);
-			descriptionSql = descriptionFormat.GetSQLString();
+				descriptionFormat.Parse(csSQLSearch);
+				descriptionSql = descriptionFormat.GetSQLString();
+			}
 		}
 
 		if (csSQLSearch.Left(3) == _T("/q ") ||
@@ -1662,7 +1747,7 @@ BOOL CQPasteWnd::FillList(CString csSQLSearch)
 
 	sql.Format(_T("SELECT %s Main.lID, Main.mText, Main.lParentID, Main.lDontAutoDelete, ")
 		_T("Main.lShortCut, Main.bIsGroup, Main.QuickPasteText, Main.clipOrder, Main.clipGroupOrder, ")
-		_T("Main.stickyClipOrder, Main.stickyClipGroupOrder, Main.lDate, Main.lastPasteDate FROM Main %s ")
+		_T("Main.stickyClipOrder, Main.stickyClipGroupOrder, Main.lDate, Main.lastPasteDate, Main.pasteCount FROM Main %s ")
 		_T("where %s order by %s"), IsDistinct, dataJoin, strFilter, csSort);
 
 
@@ -5737,6 +5822,9 @@ void CQPasteWnd::GetDispInfo(NMHDR* pNMHDR, LRESULT* pResult)
 						cs += "<pasted>";
 					}
 
+					//最近使用时间与使用次数编码进符号区, 供 QListCtrl 在行尾绘制相对时间与次数徽标(不增加额外查库)
+					cs += StrF(_T("<lastpaste:%lld><pastecount:%d>"), (long long)m_listItems[pItem->iItem].m_datePasted, m_listItems[pItem->iItem].m_pasteCount);
+
 					// pipe is the "end of symbols" marker
 					cs += "|" + CMainTableFunctions::GetDisplayText(CGetSetOptions::m_nLinesPerRow, m_listItems[pItem->iItem].m_Desc);
 
@@ -5944,7 +6032,7 @@ void CQPasteWnd::OnGetToolTipText(NMHDR* pNMHDR, LRESULT* pResult)
 		CString clipData = _T("");
 
 		int id = m_lstHeader.GetItemData(pInfo->lItem);
-		CppSQLite3Query q = theApp.m_db.execQueryEx(_T("SELECT lID, mText, lDate, lShortCut, clipOrder, clipGroupOrder, stickyClipOrder, stickyClipGroupOrder, lDontAutoDelete, QuickPasteText, lastPasteDate, globalShortCut, lParentID FROM Main WHERE lID = %d"), id);
+		CppSQLite3Query q = theApp.m_db.execQueryEx(_T("SELECT lID, mText, lDate, lShortCut, clipOrder, clipGroupOrder, stickyClipOrder, stickyClipGroupOrder, lDontAutoDelete, QuickPasteText, lastPasteDate, pasteCount, globalShortCut, lParentID FROM Main WHERE lID = %d"), id);
 		if (q.eof() == false)
 		{
 			CString clipText = q.getStringField(1);
@@ -5976,6 +6064,12 @@ void CQPasteWnd::OnGetToolTipText(NMHDR* pNMHDR, LRESULT* pResult)
 
 			COleDateTime modified((time_t)q.getInt64Field(_T("lastPasteDate")));
 			clipData += "\r\nLast Used: " + modified.Format();
+
+			int pasteCount = q.getIntField(_T("pasteCount"));
+			if (pasteCount > 0)
+			{
+				clipData += StrF(_T("\r\nUsed: %d times"), pasteCount);
+			}
 
 			if (q.getIntField(_T("lDontAutoDelete")) > 0)
 			{
@@ -6264,7 +6358,8 @@ void CQPasteWnd::OnSearchEditChange()
 	}
 
 	KillTimer(TIMER_DO_SEARCH);
-	SetTimer(TIMER_DO_SEARCH, 250, NULL);
+	//已走 FTS 索引时可缩短防抖到 150ms, 输入响应更跟手(仍合并连续按键)
+	SetTimer(TIMER_DO_SEARCH, 150, NULL);
 
 	return;
 }
@@ -6516,6 +6611,15 @@ void CQPasteWnd::FillMainTable(CMainTable& table, CppSQLite3Query& q)
 	table.m_stickyClipGroupOrder = q.getFloatField(_T("stickyClipGroupOrder"));
 	table.m_dateCopied = q.getInt64Field(_T("lDate"));
 	table.m_datePasted = q.getInt64Field(_T("lastPasteDate"));
+	//旧查询未选 pasteCount 列时容错为 0
+	try
+	{
+		table.m_pasteCount = q.getIntField(_T("pasteCount"));
+	}
+	catch (...)
+	{
+		table.m_pasteCount = 0;
+	}
 }
 
 void CQPasteWnd::OnDestroy()

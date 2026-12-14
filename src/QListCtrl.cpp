@@ -477,6 +477,75 @@ void CQListCtrl::OnCustomdrawList(NMHDR* pNMHDR, LRESULT* pResult)
 			strSymbols = csText.Left(nSymEnd);
 			csText = csText.Mid(nSymEnd + 1);
 		}
+		//解析行尾元信息令牌(由 QPasteWnd 编入符号区): 最近使用时间戳与使用次数
+		CString csMeta;
+		int metaWidth = 0;
+		CRect rcMeta;
+		{
+			__int64 lastPasteTs = 0;
+			int pasteCount = 0;
+			int nLp = strSymbols.Find(_T("<lastpaste:"));
+			if (nLp >= 0)
+			{
+				CString v = strSymbols.Mid(nLp + 11);
+				int nEnd = v.Find(_T(">"));
+				if (nEnd > 0)
+				{
+					lastPasteTs = _ttoi64(v.Left(nEnd));
+				}
+			}
+			int nPc = strSymbols.Find(_T("<pastecount:"));
+			if (nPc >= 0)
+			{
+				CString v = strSymbols.Mid(nPc + 12);
+				int nEnd = v.Find(_T(">"));
+				if (nEnd > 0)
+				{
+					pasteCount = _ttoi(v.Left(nEnd));
+				}
+			}
+			if (lastPasteTs > 0)
+			{
+				__int64 diff = (__int64)CTime::GetCurrentTime().GetTime() - lastPasteTs;
+				if (diff < 0)
+				{
+					diff = 0;
+				}
+				CString rel;
+				if (diff < 60)
+				{
+					rel = _T("now");
+				}
+				else if (diff < 3600)
+				{
+					rel.Format(_T("%dm"), (int)(diff / 60));
+				}
+				else if (diff < 86400)
+				{
+					rel.Format(_T("%dh"), (int)(diff / 3600));
+				}
+				else if (diff < 7 * 86400)
+				{
+					rel.Format(_T("%dd"), (int)(diff / 86400));
+				}
+				else if (diff < 30 * 86400)
+				{
+					rel.Format(_T("%dw"), (int)(diff / (7 * 86400)));
+				}
+				else
+				{
+					CTime tPaste((time_t)lastPasteTs);
+					rel = tPaste.Format(_T("%Y-%m-%d"));
+				}
+				csMeta = rel;
+				if (pasteCount >= 2)
+				{
+					CString countText;
+					countText.Format(_T(" x%d"), pasteCount);
+					csMeta += countText;
+				}
+			}
+		}
 
 		// Draw the background of the list item.  Colors are selected
 		// according to the item's state.
@@ -540,6 +609,28 @@ void CQListCtrl::OnCustomdrawList(NMHDR* pNMHDR, LRESULT* pResult)
 		{
 			rcText.left += m_windowDpi->Scale(3);
 		}
+		//为行尾元信息预留宽度, 主文本不与其重叠; 窗口太窄时不绘制元信息
+		if (csMeta.IsEmpty() == FALSE &&
+			rcItem.Width() > m_windowDpi->Scale(220))
+		{
+			HFONT hOldMetaFont = NULL;
+			if (m_SmallFont)
+			{
+				hOldMetaFont = (HFONT)pDC->SelectObject(m_SmallFont);
+			}
+			CSize szMeta = pDC->GetTextExtent(csMeta);
+			if (hOldMetaFont)
+			{
+				pDC->SelectObject(hOldMetaFont);
+			}
+			int needWidth = szMeta.cx + m_windowDpi->Scale(14);
+			if (rcText.Width() > needWidth + m_windowDpi->Scale(60))
+			{
+				metaWidth = needWidth;
+				rcMeta = CRect(rcItem.right - metaWidth - m_windowDpi->Scale(4), rcText.top, rcItem.right - m_windowDpi->Scale(4), rcText.bottom);
+				rcText.right = rcMeta.left - m_windowDpi->Scale(4);
+			}
+		}
 
 		bool drawInGroupIcon = true;
 		// if we are inside a group, don't display the "in group" flag
@@ -600,6 +691,30 @@ void CQListCtrl::OnCustomdrawList(NMHDR* pNMHDR, LRESULT* pResult)
 			else
 			{
 				pDC->DrawText(csText, rcText, DT_VCENTER | DT_EXPANDTABS | DT_NOPREFIX);
+			}
+		}
+		//行尾元信息: 相对时间 + 使用次数xN, 小字右对齐绘制
+		if (metaWidth > 0)
+		{
+			pDC->FillSolidRect(rcMeta, crBkgnd);
+			HFONT hOldMetaFont = NULL;
+			if (m_SmallFont)
+			{
+				hOldMetaFont = (HFONT)pDC->SelectObject(m_SmallFont);
+			}
+			COLORREF oldMetaColor = -1;
+			if ((rItem.state & LVIS_SELECTED) == 0)
+			{
+				oldMetaColor = pDC->SetTextColor(CGetSetOptions::m_Theme.ListSmallQuickPasteIndexColor());
+			}
+			pDC->DrawText(csMeta, rcMeta, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+			if (hOldMetaFont)
+			{
+				pDC->SelectObject(hOldMetaFont);
+			}
+			if (oldMetaColor != -1)
+			{
+				pDC->SetTextColor(oldMetaColor);
 			}
 		}
 
@@ -1612,7 +1727,7 @@ bool CQListCtrl::ShowFullDescription(bool bFromAuto, bool fromNextPrev)
 
 		try
 		{
-			CppSQLite3Query q = theApp.m_db.execQueryEx(_T("SELECT lID, lDate, lastPasteDate, lDontAutoDelete, QuickPasteText, lShortCut, globalShortCut, stickyClipOrder, stickyClipGroupOrder, lParentID FROM Main WHERE lID = %d"), clipId);
+			CppSQLite3Query q = theApp.m_db.execQueryEx(_T("SELECT lID, lDate, lastPasteDate, pasteCount, lDontAutoDelete, QuickPasteText, lShortCut, globalShortCut, stickyClipOrder, stickyClipGroupOrder, lParentID FROM Main WHERE lID = %d"), clipId);
 			if (q.eof() == false)
 			{
 				CString clipData;
@@ -1621,6 +1736,12 @@ bool CQListCtrl::ShowFullDescription(bool bFromAuto, bool fromNextPrev)
 
 				COleDateTime modified((time_t)q.getInt64Field(_T("lastPasteDate")));
 				clipData += _T(" | Last Used: ") + modified.Format();
+				if (q.getIntField(_T("pasteCount")) > 0)
+				{
+					CString usedText;
+					usedText.Format(_T(" | Used: %d times"), q.getIntField(_T("pasteCount")));
+					clipData += usedText;
+				}
 
 				if (q.getIntField(_T("lDontAutoDelete")) > 0)
 				{

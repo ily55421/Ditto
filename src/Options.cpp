@@ -1073,9 +1073,10 @@ void CGetSetOptions::SetMaxEntries(long lVal)
 
 long CGetSetOptions::GetMaxEntries()
 {
-	long lMax = 500;
+	//默认保存量放宽, 避免常用文本较短时间内被条数上限清理; 多次使用者另有 pasteCount>=3 豁免
+	long lMax = 2000;
 	if(GetIsPortableDitto())
-		lMax = 100;
+		lMax = 1000;
 	return GetProfileLong("MaxEntries", lMax);
 }
 
@@ -1086,7 +1087,8 @@ void CGetSetOptions::SetExpiredEntries(long lVal)
 
 long CGetSetOptions::GetExpiredEntries()
 {
-	return GetProfileLong("ExpiredEntries", 5);
+	//默认保留 30 天(原 5 天), 且多次使用的内容按 pasteCount 分级延长(见 RemoveOldEntries)
+	return GetProfileLong("ExpiredEntries", 30);
 }
 
 void CGetSetOptions::SetTripCopyCount(long lVal)
